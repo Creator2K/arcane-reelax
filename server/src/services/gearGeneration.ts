@@ -21,6 +21,14 @@ export const ONLINE_GEAR_TEMPLATES: GearTemplateConfig[] = [
   { id: 'bobber_charm', name: '浮标符咒', slot: 'charm', allocation: { strength: 0.248, intelligence: 0.259, luck: 0.271, endurance: 0.222 }, omission: { strength: 0.207, intelligence: 0.207, luck: 0.207, endurance: 0.379 } },
 ];
 
+export const MAGIC_STONE_TEMPLATE: GearTemplateConfig = {
+  id: 'magic_stone',
+  name: '魔法石',
+  slot: 'magic_stone',
+  allocation: { strength: 0.25, intelligence: 0.25, luck: 0.25, endurance: 0.25 },
+  omission: { strength: 0.25, intelligence: 0.25, luck: 0.25, endurance: 0.25 },
+};
+
 const GEAR_STATS: GearStat[] = ['strength', 'intelligence', 'luck', 'endurance'];
 
 // Exact item-level totals recovered from live v0.26.1 inventory and market samples.
@@ -88,7 +96,9 @@ function weightedPick<T>(items: T[], weights: number[], used: Set<T>): T {
 }
 
 export function rollGearStats(templateId: string, quality: number, rarity: string): Record<GearStat, number> {
-  const template = ONLINE_GEAR_TEMPLATES.find((item) => item.id === templateId) ?? ONLINE_GEAR_TEMPLATES[0];
+  const template = templateId === MAGIC_STONE_TEMPLATE.id
+    ? MAGIC_STONE_TEMPLATE
+    : (ONLINE_GEAR_TEMPLATES.find((item) => item.id === templateId) ?? ONLINE_GEAR_TEMPLATES[0]);
   const templateIndex = RARITY_ORDER.indexOf(rarity as any);
   const count = gearStatCount(rarity);
   const selected: GearStat[] = [];
@@ -133,6 +143,15 @@ export function gearSellValue(rarity: string): number {
 export function gearUpgradeCost(rarity: string, level: number): number {
   if (level < 0 || level >= 10) return 0;
   return Math.floor((UPGRADE_BASE_COST[rarity] ?? 0) * Math.pow(1.75, level));
+}
+
+export function gearCumulativeUpgradeCost(rarity: string, level: number): number {
+  const clamped = Math.max(0, Math.min(10, Math.floor(level)));
+  let total = 0;
+  for (let current = 0; current < clamped; current += 1) {
+    total += gearUpgradeCost(rarity, current);
+  }
+  return total;
 }
 
 export function gearSeedStatRange(template: GearTemplateConfig): Record<GearStat, [number, number]> {

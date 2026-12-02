@@ -2,77 +2,144 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, and, sql, desc, asc } from 'drizzle-orm';
+import { eq, and, sql, asc } from 'drizzle-orm';
 import { requireAuth } from '../services/auth.js';
 import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
 import { QUEST_REROLL_COST } from '../constants.js';
+import { withPlayerLock } from '../services/playerLock.js';
+import { ensureQuestsTx, isArcaneSurgeActive, periodInfoFor, pickDistinctQuests, questSignature, QuestPeriod } from '../services/quests.js';
+import { computeMasteryBonusBasisPoints, ensureNextMasteryTarget, recomputePlayerBiomeMastery } from '../services/mastery.js';
+import { syncAchievementProgress } from '../services/achievements.js';
+
+let achViewStaticCache: { loadedAt: number; defs: (typeof schema.achievementDefinitions.$inferSelect)[]; titles: (typeof schema.titles.$inferSelect)[] } | null = null;
+async function getAchViewStatic() {
+  const now = Date.now();
+  if (achViewStaticCache && now - achViewStaticCache.loadedAt < 60_000) return achViewStaticCache;
+  const [defs, titles] = await Promise.all([
+    db.select().from(schema.achievementDefinitions).orderBy(asc(schema.achievementDefinitions.orderIndex)),
+    db.select().from(schema.titles),
+  ]);
+  achViewStaticCache = { loadedAt: now, defs, titles };
+  return achViewStaticCache;
+}
 
 export async function registerProgressionRoutes(app: FastifyInstance) {
   app.get('/api/quests', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    await ensureQuests(player.id);
-    const rows = await db.select().from(schema.playerQuests).where(eq(schema.playerQuests.playerId, player.id));
+    const rows = await withPlayerLock(player.id, async (tx) => {
+      await ensureQuestsTx(tx, player.id);
+      await autoClaimCompletedQuestsTx(tx, player.id);
+      return tx.select().from(schema.playerQuests).where(eq(schema.playerQuests.playerId, player.id));
+    });
+    const playerBiomes = await db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, player.id));
+    const unlockedSet = new Set(['b_001', ...playerBiomes.filter((pb) => pb.isUnlocked).map((pb) => pb.biomeId)]);
     const periods = ['daily', 'weekly', 'monthly'];
-    return { periods: periods.map((period) => questPeriodPublic(period, rows)), serverTime: new Date().toISOString() };
+    return {
+      periods: periods.map((period) => questPeriodPublic(period, rows, unlockedSet)),
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.post('/api/quests/:questId/claim', async (req, reply) => {
-    const player = await requireAuth(req, reply);
+    const authPlayer = await requireAuth(req, reply);
     const questId = String((req.params as any).questId);
-    const quest = (await db.select().from(schema.playerQuests).where(and(eq(schema.playerQuests.id, questId), eq(schema.playerQuests.playerId, player.id))))[0];
-    if (!quest) throw new AppError('QUEST_NOT_FOUND', '任务不存在。');
-    if (quest.status !== 'completed') throw new AppError('QUEST_NOT_COMPLETED', '任务尚未完成。');
 
-    await db.transaction(async (tx) => {
-      await tx.update(schema.playerQuests).set({ status: 'claimed', claimedAt: new Date() }).where(eq(schema.playerQuests.id, quest.id));
-      await tx.update(schema.players).set({
-        gold: sql`${schema.players.gold} + ${quest.rewardGold}`,
-        relics: sql`${schema.players.relics} + ${quest.rewardRelics}`,
-      }).where(eq(schema.players.id, player.id));
+    await withPlayerLock(authPlayer.id, async (tx) => {
+      const quest = (await tx.select().from(schema.playerQuests).where(and(
+        eq(schema.playerQuests.id, questId),
+        eq(schema.playerQuests.playerId, authPlayer.id),
+      )))[0];
+      if (!quest) throw new AppError('QUEST_NOT_FOUND', '任务不存在。');
+      if (quest.status === 'claimed') {
+        // Idempotent no-op: already claimed, do not double-award
+        return;
+      }
+      if (quest.status !== 'completed') {
+        throw new AppError('QUEST_NOT_COMPLETED', '任务尚未完成。');
+      }
+
+      const claimed = await tx.update(schema.playerQuests)
+        .set({ status: 'claimed', claimedAt: new Date() })
+        .where(and(
+          eq(schema.playerQuests.id, quest.id),
+          eq(schema.playerQuests.playerId, authPlayer.id),
+          eq(schema.playerQuests.status, 'completed'),
+        ))
+        .returning();
+
+      if (claimed.length > 0) {
+        await tx.update(schema.players).set({
+          gold: sql`${schema.players.gold} + ${quest.rewardGold}`,
+          relics: sql`${schema.players.relics} + ${quest.rewardRelics}`,
+        }).where(eq(schema.players.id, authPlayer.id));
+      }
     });
-    const rows = await db.select().from(schema.playerQuests).where(eq(schema.playerQuests.playerId, player.id));
+
+    const [rows, playerBiomes, playerPublic] = await Promise.all([
+      db.select().from(schema.playerQuests).where(eq(schema.playerQuests.playerId, authPlayer.id)),
+      db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, authPlayer.id)),
+      shortPlayer(authPlayer.id),
+    ]);
+    const unlockedSet = new Set(['b_001', ...playerBiomes.filter((pb) => pb.isUnlocked).map((pb) => pb.biomeId)]);
     return {
-      periods: ['daily', 'weekly', 'monthly'].map((period) => questPeriodPublic(period, rows)),
-      player: shortPlayer(player.id),
+      periods: ['daily', 'weekly', 'monthly'].map((period) => questPeriodPublic(period, rows, unlockedSet)),
+      player: playerPublic,
       serverTime: new Date().toISOString(),
     };
   });
 
   app.post('/api/quests/:periodType/reroll', async (req, reply) => {
-    const player = await requireAuth(req, reply);
+    const authPlayer = await requireAuth(req, reply);
     const periodType = z.enum(['daily', 'weekly', 'monthly']).parse((req.params as any).periodType);
     const body = z.object({ periodKey: z.string().min(1).max(32) }).parse(req.body as any);
     const periodInfo = periodInfoFor(periodType);
     if (body.periodKey !== periodInfo.key) throw new AppError('QUEST_PERIOD_EXPIRED', '当前任务周期已经结束，请刷新后重试。');
-    if (player.gold < QUEST_REROLL_COST) throw new AppError('QUEST_REROLL_INSUFFICIENT_GOLD', '金币不足，任务没有发生变化。');
 
-    const [current, templates] = await Promise.all([
-      db.select().from(schema.playerQuests).where(and(
-        eq(schema.playerQuests.playerId, player.id),
-        eq(schema.playerQuests.period, periodType),
-        eq(schema.playerQuests.periodKey, periodInfo.key),
-      )),
-      db.select().from(schema.questTemplates).where(eq(schema.questTemplates.period, periodType)),
-    ]);
-    if (current.length === 0) throw new AppError('QUEST_REROLL_UNAVAILABLE', '当前没有可重随的任务。');
-    if (current.every((quest) => quest.status === 'claimed')) throw new AppError('QUESTS_ALREADY_COMPLETED', '本周期任务已全部完成，无法重随。');
+    const { rows, updatedGold, unlockedSet } = await withPlayerLock(authPlayer.id, async (tx) => {
+      await ensureQuestsTx(tx, authPlayer.id);
+      await autoClaimCompletedQuestsTx(tx, authPlayer.id);
+      const [current, playerBiomes] = await Promise.all([
+        tx.select().from(schema.playerQuests).where(and(
+          eq(schema.playerQuests.playerId, authPlayer.id),
+          eq(schema.playerQuests.period, periodType),
+          eq(schema.playerQuests.periodKey, periodInfo.key),
+        )),
+        tx.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, authPlayer.id)),
+      ]);
+      if (current.length === 0) throw new AppError('QUEST_REROLL_UNAVAILABLE', '当前没有可重随的任务。');
+      if (current.every((quest: any) => quest.status === 'claimed' || quest.status === 'completed')) {
+        throw new AppError('QUESTS_ALREADY_COMPLETED', '本周期任务已全部完成，无法重随。');
+      }
 
-    const usedTemplates = new Set<string>();
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${QUEST_REROLL_COST}` }).where(eq(schema.players.id, player.id));
-      for (const quest of current.sort((a, b) => a.slot - b.slot)) {
-        if (quest.status === 'claimed') {
-          if (quest.templateId) usedTemplates.add(quest.templateId);
-          continue;
-        }
-        const choices = templates.filter((template) => !usedTemplates.has(template.id));
-        const template = choices[Math.floor(Math.random() * choices.length)] ?? templates.find((item) => !usedTemplates.has(item.id));
-        if (!template) throw new AppError('QUEST_REROLL_UNAVAILABLE', '可用任务模板不足，无法重随。');
-        usedTemplates.add(template.id);
+      const [deducted] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${QUEST_REROLL_COST}` })
+        .where(and(eq(schema.players.id, authPlayer.id), sql`${schema.players.gold} >= ${QUEST_REROLL_COST}`))
+        .returning();
+      if (!deducted) throw new AppError('QUEST_REROLL_INSUFFICIENT_GOLD', '金币不足，任务没有发生变化。');
+
+      const unlockedSet = new Set<string>(['b_001', ...playerBiomes.filter((pb: any) => pb.isUnlocked).map((pb: any) => pb.biomeId)]);
+      const sorted = [...current].sort((a: any, b: any) => a.slot - b.slot);
+      const completedQuests = sorted.filter((q: any) => q.status === 'claimed' || q.status === 'completed');
+      const inProgressQuests = sorted.filter((q: any) => q.status !== 'claimed' && q.status !== 'completed');
+      const keptSignatures = new Set<string>(completedQuests.map((q: any) => questSignature(q)));
+      const previousSignatures = new Set<string>(inProgressQuests.map((q: any) => questSignature(q)));
+      const excludeWeatherTasks = await isArcaneSurgeActive(tx);
+      const replacements = pickDistinctQuests(
+        periodType as QuestPeriod,
+        unlockedSet,
+        inProgressQuests.length,
+        keptSignatures,
+        previousSignatures,
+        { excludeWeatherTasks },
+      );
+
+      for (let i = 0; i < inProgressQuests.length; i += 1) {
+        const quest = inProgressQuests[i]!;
+        const replacement = replacements[i];
+        if (!replacement) throw new AppError('QUEST_REROLL_UNAVAILABLE', '可用任务模板不足，无法重随。');
         await tx.update(schema.playerQuests).set({
-          templateId: template.id,
-          ...questFromTemplate(template),
+          ...replacement,
           periodKey: periodInfo.key,
           progress: 0,
           status: 'in_progress',
@@ -80,31 +147,28 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
           claimedAt: null,
         }).where(eq(schema.playerQuests.id, quest.id));
       }
+
+      const rows = await tx.select().from(schema.playerQuests).where(eq(schema.playerQuests.playerId, authPlayer.id));
+      return { rows, updatedGold: deducted.gold, unlockedSet };
     });
 
-    const [rows, updated] = await Promise.all([
-      db.select().from(schema.playerQuests).where(eq(schema.playerQuests.playerId, player.id)),
-      db.select().from(schema.players).where(eq(schema.players.id, player.id)),
-    ]);
     return {
-      period: questPeriodPublic(periodType, rows),
-      gold: updated[0].gold,
+      period: questPeriodPublic(periodType, rows, unlockedSet),
+      gold: updatedGold,
       serverTime: new Date().toISOString(),
     };
   });
 
   app.get('/api/achievements', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    await syncAchievements(player.id);
-    const [defs, progress] = await Promise.all([
-      db.select().from(schema.achievementDefinitions),
+    await syncAchievementProgress(player.id, true);
+    const [{ defs, titles }, progress] = await Promise.all([
+      getAchViewStatic(),
       db.select().from(schema.playerAchievements).where(eq(schema.playerAchievements.playerId, player.id)),
     ]);
     const progMap = new Map(progress.map((p) => [p.achievementId, p]));
-    const titles = await db.select().from(schema.titles);
     const titleMap = new Map(titles.map((t) => [t.id, t.name]));
-    const seriesDefs = await db.select().from(schema.achievementDefinitions);
-    const seriesNames = new Map(seriesDefs.filter((s) => s.seriesId).map((s) => [s.seriesId, s.seriesId]));
+    const seriesNames = new Map(defs.filter((s) => s.seriesId).map((s) => [s.seriesId, s.seriesName ?? s.seriesId]));
     const achievements = defs.map((d) => {
       const rec = progMap.get(d.id);
       return {
@@ -139,34 +203,50 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
   });
 
   app.post('/api/achievements/:achievementId/claim', async (req, reply) => {
-    const player = await requireAuth(req, reply);
+    const authPlayer = await requireAuth(req, reply);
     const achievementId = String((req.params as any).achievementId);
-    const rec = (await db.select().from(schema.playerAchievements).where(and(
-      eq(schema.playerAchievements.playerId, player.id),
-      eq(schema.playerAchievements.achievementId, achievementId),
-    )))[0];
-    if (!rec || rec.status !== 'claimable') throw new AppError('ACHIEVEMENT_NOT_CLAIMABLE', '该成就暂不可领取。');
     const def = (await db.select().from(schema.achievementDefinitions).where(eq(schema.achievementDefinitions.id, achievementId)))[0];
     if (!def) throw new AppError('ACHIEVEMENT_NOT_FOUND', '成就不存在。');
 
-    await db.transaction(async (tx) => {
-      await tx.update(schema.playerAchievements).set({ status: 'claimed', claimedAt: new Date() }).where(and(
-        eq(schema.playerAchievements.playerId, player.id),
+    const updatedRec = await withPlayerLock(authPlayer.id, async (tx) => {
+      const rec = (await tx.select().from(schema.playerAchievements).where(and(
+        eq(schema.playerAchievements.playerId, authPlayer.id),
         eq(schema.playerAchievements.achievementId, achievementId),
-      ));
-      await tx.update(schema.players).set({ relics: sql`${schema.players.relics} + ${def.rewardRelics}` }).where(eq(schema.players.id, player.id));
+      )))[0];
+      if (!rec) throw new AppError('ACHIEVEMENT_NOT_CLAIMABLE', '该成就暂不可领取。');
+      if (rec.status === 'claimed') {
+        return rec;
+      }
+      if (rec.status !== 'claimable') {
+        throw new AppError('ACHIEVEMENT_NOT_CLAIMABLE', '该成就暂不可领取。');
+      }
+
+      const claimed = await tx.update(schema.playerAchievements)
+        .set({ status: 'claimed', claimedAt: new Date() })
+        .where(and(
+          eq(schema.playerAchievements.playerId, authPlayer.id),
+          eq(schema.playerAchievements.achievementId, achievementId),
+          eq(schema.playerAchievements.status, 'claimable'),
+        ))
+        .returning();
+
+      if (!claimed.length) throw new AppError('ACHIEVEMENT_NOT_CLAIMABLE', '该成就暂不可领取。');
+
+      if (def.rewardRelics > 0) {
+        await tx.update(schema.players)
+          .set({ relics: sql`${schema.players.relics} + ${def.rewardRelics}` })
+          .where(eq(schema.players.id, authPlayer.id));
+      }
+      return claimed[0];
     });
-    const [updatedRec, titles, allTitles, playerRow] = await Promise.all([
-      db.select().from(schema.playerAchievements).where(and(
-        eq(schema.playerAchievements.playerId, player.id),
-        eq(schema.playerAchievements.achievementId, achievementId),
-      )),
-      buildTitles(player.id),
+
+    const [titles, allTitles, playerRow] = await Promise.all([
+      buildTitles(authPlayer.id),
       db.select().from(schema.titles),
-      db.select().from(schema.players).where(eq(schema.players.id, player.id)),
+      db.select().from(schema.players).where(eq(schema.players.id, authPlayer.id)),
     ]);
     return {
-      achievement: achievementPublic(def, updatedRec[0], new Map(allTitles.map((title) => [title.id, title.name]))),
+      achievement: achievementPublic(def, updatedRec, new Map(allTitles.map((title) => [title.id, title.name]))),
       titles,
       relics: playerRow[0].relics,
       serverTime: new Date().toISOString(),
@@ -174,36 +254,39 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
   });
 
   app.post('/api/achievements/claim-all', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    const claimable = await db.select().from(schema.playerAchievements).where(and(
-      eq(schema.playerAchievements.playerId, player.id),
-      eq(schema.playerAchievements.status, 'claimable'),
-    ));
-    let relics = 0;
+    const authPlayer = await requireAuth(req, reply);
     const definitions = new Map((await db.select().from(schema.achievementDefinitions)).map((definition) => [definition.id, definition]));
-    await db.transaction(async (tx) => {
-      for (const rec of claimable) {
-        const definition = definitions.get(rec.achievementId);
-        relics += definition?.rewardRelics ?? 0;
-        await tx.update(schema.playerAchievements).set({ status: 'claimed', claimedAt: new Date() }).where(and(
-          eq(schema.playerAchievements.playerId, player.id),
-          eq(schema.playerAchievements.achievementId, rec.achievementId),
-        ));
+
+    const claimedRows = await withPlayerLock(authPlayer.id, async (tx) => {
+      const transitioned = await tx.update(schema.playerAchievements)
+        .set({ status: 'claimed', claimedAt: new Date() })
+        .where(and(
+          eq(schema.playerAchievements.playerId, authPlayer.id),
+          eq(schema.playerAchievements.status, 'claimable'),
+        ))
+        .returning();
+
+      let relics = 0;
+      for (const rec of transitioned) {
+        relics += definitions.get(rec.achievementId)?.rewardRelics ?? 0;
       }
-      if (relics > 0) await tx.update(schema.players).set({ relics: sql`${schema.players.relics} + ${relics}` }).where(eq(schema.players.id, player.id));
+      if (relics > 0) {
+        await tx.update(schema.players)
+          .set({ relics: sql`${schema.players.relics} + ${relics}` })
+          .where(eq(schema.players.id, authPlayer.id));
+      }
+      return transitioned;
     });
-    const [progressRows, titles, allTitles, playerRow] = await Promise.all([
-      db.select().from(schema.playerAchievements).where(eq(schema.playerAchievements.playerId, player.id)),
-      buildTitles(player.id),
+
+    const [titles, allTitles, playerRow] = await Promise.all([
+      buildTitles(authPlayer.id),
       db.select().from(schema.titles),
-      db.select().from(schema.players).where(eq(schema.players.id, player.id)),
+      db.select().from(schema.players).where(eq(schema.players.id, authPlayer.id)),
     ]);
     const titleMap = new Map(allTitles.map((title) => [title.id, title.name]));
-    const claimedIds = new Set(claimable.map((item) => item.achievementId));
     return {
-      achievements: progressRows
-        .filter((row) => claimedIds.has(row.achievementId))
-        .map((row) => {
+      achievements: claimedRows
+        .map((row: any) => {
           const definition = definitions.get(row.achievementId);
           return definition ? achievementPublic(definition, row, titleMap) : null;
         })
@@ -216,71 +299,27 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
 
   app.get('/api/mastery', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const [biomes, playerBiomes, targets, progress, inventory] = await Promise.all([
-      db.select().from(schema.biomes).orderBy(schema.biomes.orderIndex),
-      db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, player.id)),
-      db.select().from(schema.masteryTargets),
-      db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, player.id)),
-      db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
-    ]);
-    const progMap = new Map(progress.map((p) => [p.targetId, p]));
-    const invMap = new Map(inventory.map((i) => [i.fishId, i]));
-    const fishDefs = await db.select().from(schema.fish);
-    const fishMap = new Map(fishDefs.map((f) => [f.id, f]));
-
-    let totalLevel = 0;
-    const biomeList = [];
-    for (const b of biomes) {
-      const pb = playerBiomes.find((x) => x.biomeId === b.id);
-      const rarities = [];
-      let biomeLevel = pb?.masteryLevel ?? 0;
-      totalLevel += biomeLevel;
-      for (const rarity of ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane']) {
-        const target = targets.filter((t) => t.biomeId === b.id && t.rarity === rarity).sort((a, b) => a.levelIndex - b.levelIndex);
-        if (!target.length) continue;
-        const t = target[0];
-        const rec = progMap.get(t.id);
-        const fish = fishMap.get(t.fishId);
-        const inv = invMap.get(t.fishId);
-        rarities.push({
-          rarity,
-          rarityName: rarityNameOf(rarity),
-          completedLevel: rec?.completedLevel ?? 0,
-          targetLevel: (rec?.completedLevel ?? 0) + 1,
-          isWaiting: false,
-          fish: fish ? { id: fish.id, name: fish.name, imagePath: fish.imagePath } : null,
-          requiredQuantity: t.requiredQuantity,
-          contributedQuantity: rec?.contributedQuantity ?? 0,
-          remainingQuantity: Math.max(0, t.requiredQuantity - (rec?.contributedQuantity ?? 0)),
-          availableQuantity: inv?.quantity ?? 0,
-          isFishLocked: inv?.isLocked ?? false,
-          xpBonusBasisPoints: (rec?.completedLevel ?? 0) * t.xpBonusBasisPointsPerLevel,
-          directGoldBonusBasisPoints: (rec?.completedLevel ?? 0) * t.directGoldBonusBasisPointsPerLevel,
-        });
-      }
-      biomeList.push({
-        biomeId: b.id,
-        biomeName: b.name,
-        requiredLevel: b.requiredLevel,
-        isUnlocked: pb?.isUnlocked ?? false,
-        masteryLevel: biomeLevel,
-        xpBonusBasisPoints: pb?.xpBonusBasisPoints ?? 0,
-        directGoldBonusBasisPoints: pb?.directGoldBonusBasisPoints ?? 0,
-        rarities,
-      });
-    }
-    return {
-      points: { earned: totalLevel, spent: totalLevel, available: 0 },
-      totalLevel,
-      highestBiomeLevel: Math.max(0, ...biomeList.map((b) => b.masteryLevel)),
-      biomes: biomeList,
-      serverTime: new Date().toISOString(),
-    };
+    return buildMasteryState(player.id);
   });
 
   app.post('/api/mastery/:targetId/contribute', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    return contributeMastery(player.id, String((req.params as any).targetId), Math.max(1, Number((req.body as any)?.quantity ?? 1)));
+    const targetId = String((req.params as any).targetId);
+    const qty = Math.max(1, Number((req.body as any)?.quantity ?? 1));
+    const res = await contributeMastery(player.id, targetId, qty);
+    const state = await buildMasteryState(player.id);
+    const biome = state.biomes.find((b) => b.biomeId === res.biomeId) ?? state.biomes[0];
+    return {
+      success: true,
+      biome,
+      points: state.points,
+      masteryLevelsGained: res.biomeLevelsGained,
+      pointsEarned: res.biomeLevelsGained,
+      completedRarities: res.rarityCompleted ? [res.rarity] : [],
+      consumed: res.contributed > 0 ? [{ fishId: res.fishId, rarity: res.rarity, quantity: res.contributed }] : [],
+      contributed: res.contributed,
+      serverTime: state.serverTime,
+    };
   });
 
   app.post('/api/mastery/:biomeId/requirements/:rarity/contribute', async (req, reply) => {
@@ -291,9 +330,25 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
     const targets = await db.select().from(schema.masteryTargets).where(and(eq(schema.masteryTargets.biomeId, biomeId), eq(schema.masteryTargets.rarity, rarity))).orderBy(asc(schema.masteryTargets.levelIndex));
     const progress = await db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, player.id));
     const map = new Map(progress.map((row) => [row.targetId, row]));
-    const target = targets.find((item) => (map.get(item.id)?.completedLevel ?? 0) < item.maxLevel);
+    let target = targets.find((item) => (map.get(item.id)?.completedLevel ?? 0) < 1) ?? null;
+    if (!target) {
+      target = await ensureNextMasteryTarget(db, biomeId, rarity, targets.length);
+    }
     if (!target) throw new AppError('TARGET_NOT_FOUND', '专精目标不存在或已完成。');
-    return contributeMastery(player.id, target.id, quantity);
+    const res = await contributeMastery(player.id, target.id, quantity);
+    const state = await buildMasteryState(player.id);
+    const biome = state.biomes.find((b) => b.biomeId === biomeId) ?? state.biomes[0];
+    return {
+      success: true,
+      biome,
+      points: state.points,
+      masteryLevelsGained: res.biomeLevelsGained,
+      pointsEarned: res.biomeLevelsGained,
+      completedRarities: res.rarityCompleted ? [rarity] : [],
+      consumed: res.contributed > 0 ? [{ fishId: res.fishId, rarity, quantity: res.contributed }] : [],
+      contributed: res.contributed,
+      serverTime: state.serverTime,
+    };
   });
 
   app.post('/api/mastery/:biomeId/contribute-all', async (req, reply) => {
@@ -304,141 +359,127 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
     const progress = await db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, player.id));
     const map = new Map(progress.map((row) => [row.targetId, row]));
     let totalContributed = 0;
+    let totalBiomeLevelsGained = 0;
+    const completedRarities: string[] = [];
+    const consumed: Array<{ fishId: string; rarity: string; quantity: number }> = [];
+    const seenRarity = new Set<string>();
     for (const target of targets) {
-      if (excluded.has(target.rarity) || (map.get(target.id)?.completedLevel ?? 0) >= target.maxLevel) continue;
+      if (excluded.has(target.rarity) || seenRarity.has(target.rarity)) continue;
+      if ((map.get(target.id)?.completedLevel ?? 0) >= 1) continue;
+      seenRarity.add(target.rarity);
       const inv = (await db.select().from(schema.playerInventoryFish).where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, target.fishId))))[0];
-      if (!inv || inv.quantity <= 0) continue;
-      const result = await contributeMastery(player.id, target.id, inv.quantity);
-      totalContributed += Number(result.contributed ?? 0);
+      if (!inv || inv.quantity <= 0 || inv.isLocked) continue;
+      try {
+        const result = await contributeMastery(player.id, target.id, inv.quantity);
+        totalContributed += Number(result.contributed ?? 0);
+        totalBiomeLevelsGained += Number(result.biomeLevelsGained ?? 0);
+        if (result.rarityCompleted) completedRarities.push(target.rarity);
+        if (result.contributed > 0) consumed.push({ fishId: target.fishId, rarity: target.rarity, quantity: result.contributed });
+      } catch {
+        // skip individual rarity if waiting, fish insufficient, or target maxed
+      }
     }
-    return { success: true, contributed: totalContributed, serverTime: new Date().toISOString() };
+    const state = await buildMasteryState(player.id);
+    const biome = state.biomes.find((b) => b.biomeId === biomeId) ?? state.biomes[0];
+    return {
+      success: true,
+      biome,
+      points: state.points,
+      masteryLevelsGained: totalBiomeLevelsGained,
+      pointsEarned: totalBiomeLevelsGained,
+      completedRarities,
+      consumed,
+      contributed: totalContributed,
+      serverTime: state.serverTime,
+    };
   });
 
   app.get('/api/mastery/talents', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const [talents, playerTalents] = await Promise.all([
-      db.select().from(schema.talents).orderBy(schema.talents.orderIndex),
-      db.select().from(schema.playerTalents).where(eq(schema.playerTalents.playerId, player.id)),
-    ]);
-    const rankMap = new Map(playerTalents.map((t) => [t.talentId, t.rank]));
-    const points = { earned: 0, spent: 0, available: 0 };
-    for (const t of talents) {
-      const rank = rankMap.get(t.id) ?? 0;
-      points.spent += upgradeCostFor(rank);
-      points.available -= upgradeCostFor(rank);
-    }
-    points.available = Math.max(0, points.earned - points.spent);
-    void points.spent;
-
-    return {
-      points: { earned: 0, spent: 0, available: 0 },
-      talents: talents.map((t) => {
-        const rank = rankMap.get(t.id) ?? 0;
-        const eff = typeof t.effectPerRank === 'number' ? t.effectPerRank * rank : t.effectPerRank;
-        const nextEff = typeof t.effectPerRank === 'number' ? t.effectPerRank * (rank + 1) : t.effectPerRank;
-        const prereqOk = !t.prerequisiteTalentId || (rankMap.get(t.prerequisiteTalentId) ?? 0) >= (t.prerequisiteRank ?? 0);
-        return {
-          id: t.id,
-          name: t.name,
-          description: t.description,
-          rank,
-          effectKind: t.effectKind,
-          effectPerRank: t.effectPerRank,
-          currentEffect: eff,
-          nextEffect: nextEff,
-          upgradeCost: upgradeCostFor(rank + 1) - upgradeCostFor(rank),
-          prerequisiteTalentId: t.prerequisiteTalentId,
-          prerequisiteRank: t.prerequisiteRank,
-          canUpgrade: prereqOk,
-          blockedReason: !prereqOk ? 'prerequisite' : 'points',
-        };
-      }),
-      reset: { cost: { gold: 50000000, fragments: 2500 }, canReset: false },
-      serverTime: new Date().toISOString(),
-    };
+    return buildTalentsState(player.id);
   });
 
   app.post('/api/mastery/talents/:talentId/upgrade', async (req, reply) => {
-    const player = await requireAuth(req, reply);
+    const authPlayer = await requireAuth(req, reply);
     const talentId = String((req.params as any).talentId);
     const talent = (await db.select().from(schema.talents).where(eq(schema.talents.id, talentId)))[0];
     if (!talent) throw new AppError('TALENT_NOT_FOUND', '天赋不存在。');
-    const rec = (await db.select().from(schema.playerTalents).where(and(eq(schema.playerTalents.playerId, player.id), eq(schema.playerTalents.talentId, talentId))))[0];
-    const rank = rec?.rank ?? 0;
-    if (rank >= talent.maxRank) throw new AppError('TALENT_MAX', '该天赋已满级。');
-    // only if points available (server awards points on mastery levels); here auto-award 1 point per upgrade with gold cost
-    const cost = 500000;
-    if (player.gold < cost) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${cost}` }).where(eq(schema.players.id, player.id));
-      await tx.insert(schema.playerTalents).values({ playerId: player.id, talentId, rank: rank + 1 })
+
+    await withPlayerLock(authPlayer.id, async (tx) => {
+      const [playerBiomes, playerTalents] = await Promise.all([
+        tx.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, authPlayer.id)),
+        tx.select().from(schema.playerTalents).where(eq(schema.playerTalents.playerId, authPlayer.id)),
+      ]);
+      const rankMap = new Map<string, number>(playerTalents.map((t: any) => [String(t.talentId), Number(t.rank ?? 0)]));
+      const rank: number = rankMap.get(talentId) ?? 0;
+      if (rank >= talent.maxRank) throw new AppError('TALENT_MAX', '该天赋已满级。');
+      if (talent.prerequisiteTalentId) {
+        const prereqRank: number = rankMap.get(talent.prerequisiteTalentId) ?? 0;
+        const needed = Math.max(Number(talent.prerequisiteRank ?? 1), rank + 1);
+        if (prereqRank < needed) {
+          throw new AppError('TALENT_PREREQUISITE_REQUIRED', '前置天赋等级不足。请先把前置天赋提升到相同等级。');
+        }
+      }
+      const earned = playerBiomes.reduce((s: number, pb: any) => s + Number(pb.masteryLevel ?? 0), 0);
+      const spent = playerTalents.reduce((s: number, pt: any) => s + upgradeCostFor(Number(pt.rank ?? 0)), 0);
+      const available = Math.max(0, earned - spent);
+      const stepCost = Math.max(1, upgradeCostFor(rank + 1) - upgradeCostFor(rank));
+      if (available < stepCost) {
+        throw new AppError('MASTERY_POINTS_INSUFFICIENT', '可用专精点不足。提升任意地图的整体专精等级后再升级。');
+      }
+      await tx.insert(schema.playerTalents).values({ playerId: authPlayer.id, talentId, rank: rank + 1 })
         .onConflictDoUpdate({ target: [schema.playerTalents.playerId, schema.playerTalents.talentId], set: { rank: rank + 1 } });
     });
-    return { success: true };
+    return buildTalentsState(authPlayer.id);
   });
 
   app.post('/api/mastery/talents/reset', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    if (player.gold < 50000000) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
-    if (player.fragments < 2500) throw new AppError('INSUFFICIENT_FRAGMENTS', '奥秘碎片不足。');
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({
+    const authPlayer = await requireAuth(req, reply);
+    const ranksReset = await withPlayerLock(authPlayer.id, async (tx) => {
+      const existing = await tx.select().from(schema.playerTalents).where(eq(schema.playerTalents.playerId, authPlayer.id));
+      const totalRanks = existing.reduce((s: number, t: any) => s + Number(t.rank ?? 0), 0);
+      if (totalRanks <= 0) throw new AppError('NO_TALENTS_TO_RESET', '当前没有可重置的天赋。');
+      const [deducted] = await tx.update(schema.players).set({
         gold: sql`${schema.players.gold} - 50000000`,
-        fragments: sql`${schema.players.fragments} - 2500`,
-      }).where(eq(schema.players.id, player.id));
-      await tx.update(schema.playerTalents).set({ rank: 0 }).where(eq(schema.playerTalents.playerId, player.id));
+        relics: sql`${schema.players.relics} - 2500`,
+      }).where(and(
+        eq(schema.players.id, authPlayer.id),
+        sql`${schema.players.gold} >= 50000000 AND ${schema.players.relics} >= 2500`,
+      )).returning();
+      if (!deducted) throw new AppError('INSUFFICIENT_RESOURCES', '金币或遗物不足。');
+      await tx.update(schema.playerTalents).set({ rank: 0 }).where(eq(schema.playerTalents.playerId, authPlayer.id));
+      return totalRanks;
     });
-    return { success: true };
+    const [talentsState, playerOut] = await Promise.all([
+      buildTalentsState(authPlayer.id),
+      shortPlayer(authPlayer.id),
+    ]);
+    return { ...talentsState, player: playerOut, ranksReset };
   });
 }
 
-function questFromTemplate(t: typeof schema.questTemplates.$inferSelect) {
-  let biomeName: string | null = null;
-  if (t.biomeId) {
-    const names: Record<string, string> = {
-      b_001: '月落溪谷', b_002: '雾语湿地', b_003: '镜潮海岸', b_004: '雷痕峡湾', b_005: '星根洞窟',
-      b_006: '霞栖湖原', b_007: '云汐悬湖', b_008: '赤砂涌泉', b_009: '极昼冰湾', b_010: '沉钟古港',
-      b_011: '翡翠洪林', b_012: '熔潮环礁', b_013: '天穹鲸海', b_014: '时镜回流', b_015: '星渊圣海',
-    };
-    biomeName = names[t.biomeId] ?? t.biomeId;
+async function autoClaimCompletedQuestsTx(tx: any, playerId: string) {
+  const claimed = await tx.update(schema.playerQuests)
+    .set({ status: 'claimed', claimedAt: new Date() })
+    .where(and(
+      eq(schema.playerQuests.playerId, playerId),
+      eq(schema.playerQuests.status, 'completed'),
+      sql`${schema.playerQuests.claimedAt} IS NULL`,
+    ))
+    .returning();
+  if (!claimed.length) return;
+  let addGold = 0;
+  let addRelics = 0;
+  for (const q of claimed) {
+    addGold += Number(q.rewardGold ?? 0);
+    addRelics += Number(q.rewardRelics ?? 0);
   }
-  const baitName = t.baitTier ? baitTierName(t.baitTier) : null;
-  return {
-    category: t.category,
-    objectiveType: t.objectiveType,
-    description: t.descriptionTemplate
-      .replace('{target}', t.target.toLocaleString('zh-CN'))
-      .replace('{biome}', biomeName ?? '')
-      .replace('{weather}', weatherName(t.weatherId) ?? '')
-      .replace('{baittier}', baitName ?? ''),
-    target: t.target,
-    rewardRelics: t.rewardRelics,
-    rewardGold: t.rewardGold,
-    biomeId: t.biomeId,
-    biomeName,
-    isBiomeUnlocked: t.biomeId ? true : null,
-    weatherId: t.weatherId,
-    weatherName: weatherName(t.weatherId),
-    baitId: t.baitTier ? 'bait_' + t.baitTier : null,
-    baitName,
-    rarity: t.rarity,
-    rarityName: t.rarity ? rarityNameOf(t.rarity) : null,
-    settlementMode: t.settlementMode,
-  };
-}
-
-function baitTierName(tier: string): string {
-  const map: Record<string, string> = { basic: '基础饵', low: '低级饵', medium: '中级饵', high: '高级饵', supreme: '顶级饵' };
-  return map[tier] ?? tier;
-}
-
-function weatherName(id: string | null): string | null {
-  if (!id) return null;
-  const map: Record<string, string> = {
-    clear: '晴朗', rain: '雨幕', gale: '强风', mist: '浓雾', heatwave: '热浪',
-    tempest: '雷暴', wither_tide: '枯潮', gilded_current: '金风', arcane_surge: '奥秘涌流',
-  };
-  return map[id] ?? id;
+  if (addGold > 0 || addRelics > 0) {
+    await tx.update(schema.players).set({
+      gold: sql`${schema.players.gold} + ${addGold}`,
+      relics: sql`${schema.players.relics} + ${addRelics}`,
+    }).where(eq(schema.players.id, playerId));
+  }
 }
 
 function rarityNameOf(id: string): string {
@@ -450,37 +491,11 @@ function rarityNameOf(id: string): string {
 }
 
 function upgradeCostFor(rank: number): number {
-  if (rank <= 0) return 0;
-  if (rank <= 2) return rank;
-  if (rank <= 5) return 2;
-  return 3;
-}
-
-function periodInfoFor(period: string) {
-  const now = new Date();
-  const china = new Date(now.getTime() + 8 * 60 * 60 * 1000);
-  const p = (n: number) => String(n).padStart(2, '0');
-  const today = `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
-  if (period === 'daily') {
-    return {
-      key: today,
-      startsAt: new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate(), 0, 0, 0) - 8 * 3600 * 1000),
-      endsAt: new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate() + 1, 0, 0, 0) - 8 * 3600 * 1000),
-    };
+  let total = 0;
+  for (let r = 1; r <= rank; r += 1) {
+    total += r <= 2 ? 1 : r <= 5 ? 2 : 3;
   }
-  if (period === 'weekly') {
-    const monday = new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate() - ((china.getUTCDay() + 6) % 7), 0, 0, 0) - 8 * 3600 * 1000);
-    return {
-      key: monday.toISOString().slice(0, 10),
-      startsAt: monday,
-      endsAt: new Date(monday.getTime() + 7 * 24 * 3600 * 1000),
-    };
-  }
-  return {
-    key: today.slice(0, 7),
-    startsAt: new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), 1, 0, 0, 0) - 8 * 3600 * 1000),
-    endsAt: new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth() + 1, 1, 0, 0, 0) - 8 * 3600 * 1000),
-  };
+  return total;
 }
 
 function achievementPublic(
@@ -511,12 +526,16 @@ function achievementPublic(
   };
 }
 
-function questPeriodPublic(period: string, rows: (typeof schema.playerQuests.$inferSelect)[]) {
+function questPeriodPublic(
+  period: string,
+  rows: (typeof schema.playerQuests.$inferSelect)[],
+  unlockedSet?: Set<string>,
+) {
   const info = periodInfoFor(period);
   const tasks = rows
     .filter((row) => row.period === period && row.periodKey === info.key)
     .sort((a, b) => a.slot - b.slot);
-  const completedCount = tasks.filter((task) => task.status === 'claimed').length;
+  const completedCount = tasks.filter((task) => task.status === 'claimed' || task.status === 'completed').length;
   return {
     type: period,
     key: info.key,
@@ -526,11 +545,11 @@ function questPeriodPublic(period: string, rows: (typeof schema.playerQuests.$in
     totalCount: tasks.length,
     canReroll: tasks.length > 0 && completedCount < tasks.length,
     rerollGoldCost: QUEST_REROLL_COST,
-    tasks: tasks.map(questPublic),
+    tasks: tasks.map((q) => questPublic(q, unlockedSet)),
   };
 }
 
-function questPublic(q: typeof schema.playerQuests.$inferSelect) {
+function questPublic(q: typeof schema.playerQuests.$inferSelect, unlockedSet?: Set<string>) {
   return {
     id: q.id,
     slot: q.slot,
@@ -540,11 +559,12 @@ function questPublic(q: typeof schema.playerQuests.$inferSelect) {
     target: q.target,
     progress: q.progress,
     rewardRelics: q.rewardRelics,
-    status: q.status,
-    completedAt: q.completedAt?.toISOString() ?? null,
+    rewardGold: q.rewardGold,
+    status: q.status === 'claimed' ? 'completed' : q.status,
+    completedAt: (q.completedAt ?? q.claimedAt)?.toISOString() ?? null,
     biomeId: q.biomeId,
     biomeName: q.biomeName,
-    isBiomeUnlocked: q.isBiomeUnlocked,
+    isBiomeUnlocked: q.biomeId ? (unlockedSet ? unlockedSet.has(q.biomeId) : q.isBiomeUnlocked) : null,
     weatherId: q.weatherId,
     weatherName: q.weatherName,
     baitId: q.baitId,
@@ -555,31 +575,9 @@ function questPublic(q: typeof schema.playerQuests.$inferSelect) {
   };
 }
 
-async function ensureQuests(playerId: string) {
-  for (const period of ['daily', 'weekly', 'monthly']) {
-    const info = periodInfoFor(period);
-    const existing = await db.select().from(schema.playerQuests).where(and(
-      eq(schema.playerQuests.playerId, playerId),
-      eq(schema.playerQuests.period, period),
-      eq(schema.playerQuests.periodKey, info.key),
-    ));
-    if (existing.length > 0) continue;
-    const templates = await db.select().from(schema.questTemplates).where(eq(schema.questTemplates.period, period));
-    for (const t of templates) {
-      await db.insert(schema.playerQuests).values({
-        playerId,
-        period,
-        periodKey: info.key,
-        slot: t.slot,
-        templateId: t.id,
-        ...questFromTemplate(t),
-      });
-    }
-  }
-}
-
 async function syncAchievements(playerId: string) {
   const player = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
+  if (!player) return;
   const [defs, progress] = await Promise.all([
     db.select().from(schema.achievementDefinitions),
     db.select().from(schema.playerAchievements).where(eq(schema.playerAchievements.playerId, playerId)),
@@ -602,13 +600,12 @@ async function syncAchievements(playerId: string) {
 }
 
 async function achievementValue(playerId: string, achievementId: string, player: typeof schema.players.$inferSelect): Promise<number> {
-  const [stats, weatherCasts, baitCasts, biomeCasts, inv, biomes, playerBiomes, mastery, rods, fishRows] = await Promise.all([
+  const [stats, weatherCasts, baitCasts, biomeCasts, inv, playerBiomes, mastery, rods, fishRows] = await Promise.all([
     db.select().from(schema.playerStats).where(eq(schema.playerStats.playerId, playerId)),
     db.select().from(schema.playerWeatherCasts).where(eq(schema.playerWeatherCasts.playerId, playerId)),
     db.select().from(schema.playerBaitCasts).where(eq(schema.playerBaitCasts.playerId, playerId)),
     db.select().from(schema.playerBiomeCasts).where(eq(schema.playerBiomeCasts.playerId, playerId)),
     db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
-    db.select().from(schema.biomes),
     db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId)),
     db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
     db.select().from(schema.playerRods).where(eq(schema.playerRods.playerId, playerId)),
@@ -695,35 +692,286 @@ async function shortPlayer(playerId: string) {
   return (await buildSession(p)).player;
 }
 
+async function buildMasteryState(playerId: string) {
+  const [biomes, playerBiomes, targets, progress, inventory, fishDefs, playerTalents] = await Promise.all([
+    db.select().from(schema.biomes).orderBy(schema.biomes.orderIndex),
+    db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId)),
+    db.select().from(schema.masteryTargets),
+    db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
+    db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
+    db.select().from(schema.fish),
+    db.select().from(schema.playerTalents).where(eq(schema.playerTalents.playerId, playerId)),
+  ]);
+  const progMap = new Map(progress.map((p) => [p.targetId, p]));
+  const invMap = new Map(inventory.map((i) => [i.fishId, i]));
+  const fishMap = new Map(fishDefs.map((f) => [f.id, f]));
+
+  const MASTERY_RARITIES = ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane'] as const;
+  const MAX_RARITY_LEAD = 3;
+
+  let totalLevel = 0;
+  const biomeList = [];
+  for (const b of biomes) {
+    const pb = playerBiomes.find((x) => x.biomeId === b.id);
+    const rarityCompletedMap = new Map<string, number>();
+    const rarityTargetsByRarity = new Map<string, typeof targets>();
+    for (const rarity of MASTERY_RARITIES) {
+      const rarityTargets = targets
+        .filter((t) => t.biomeId === b.id && t.rarity === rarity)
+        .sort((a, b2) => a.levelIndex - b2.levelIndex);
+      rarityTargetsByRarity.set(rarity, rarityTargets);
+      const completedCount = rarityTargets.filter((item) => (progMap.get(item.id)?.completedLevel ?? 0) >= 1).length;
+      rarityCompletedMap.set(rarity, completedCount);
+    }
+    const biomeLevel = Math.min(...MASTERY_RARITIES.map((rarity) => rarityCompletedMap.get(rarity) ?? 0));
+    const isUnlocked = b.id === 'b_001' || (pb?.isUnlocked ?? false);
+    if (isUnlocked) totalLevel += biomeLevel;
+
+    const rarities = [];
+    for (const rarity of MASTERY_RARITIES) {
+      const rarityTargets = rarityTargetsByRarity.get(rarity) ?? [];
+      if (!rarityTargets.length) continue;
+      const completedLevel = rarityCompletedMap.get(rarity) ?? 0;
+      let activeTarget = rarityTargets.find((item) => (progMap.get(item.id)?.completedLevel ?? 0) < 1) ?? null;
+      if (!activeTarget) {
+        activeTarget = await ensureNextMasteryTarget(db, b.id, rarity, completedLevel);
+      }
+      const isMaxed = !activeTarget;
+      const isWaiting = !isMaxed && completedLevel >= biomeLevel + MAX_RARITY_LEAD;
+      const rec = activeTarget ? progMap.get(activeTarget.id) : null;
+      const fish = activeTarget && !isWaiting ? fishMap.get(activeTarget.fishId) : null;
+      const inv = activeTarget && !isWaiting ? invMap.get(activeTarget.fishId) : null;
+      const requiredQuantity = activeTarget && !isWaiting ? Number(activeTarget.requiredQuantity) : 0;
+      const contributedQuantity = activeTarget && !isWaiting ? Math.min(requiredQuantity, Math.max(0, Number(rec?.contributedQuantity ?? 0))) : 0;
+      const completedTargets = rarityTargets.filter((item) => (progMap.get(item.id)?.completedLevel ?? 0) >= 1);
+      const xpBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.xpBonusBasisPointsPerLevel ?? computeMasteryBonusBasisPoints(item.rarity)), 0);
+      const directGoldBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.directGoldBonusBasisPointsPerLevel ?? computeMasteryBonusBasisPoints(item.rarity)), 0);
+      rarities.push({
+        rarity,
+        rarityName: rarityNameOf(rarity),
+        completedLevel,
+        targetLevel: isMaxed || isWaiting ? null : completedLevel + 1,
+        isWaiting,
+        fish: fish ? { id: fish.id, name: fish.name, imagePath: fish.imagePath } : null,
+        requiredQuantity,
+        contributedQuantity,
+        remainingQuantity: isMaxed || isWaiting ? 0 : Math.max(0, requiredQuantity - contributedQuantity),
+        availableQuantity: inv?.quantity ?? 0,
+        isFishLocked: inv?.isLocked ?? false,
+        xpBonusBasisPoints,
+        directGoldBonusBasisPoints,
+      });
+    }
+    const rarityXpSum = rarities.reduce((sum, r) => sum + Number(r.xpBonusBasisPoints ?? 0), 0);
+    const rarityGoldSum = rarities.reduce((sum, r) => sum + Number(r.directGoldBonusBasisPoints ?? 0), 0);
+    biomeList.push({
+      biomeId: b.id,
+      biomeName: b.name,
+      requiredLevel: b.requiredLevel,
+      isUnlocked,
+      masteryLevel: biomeLevel,
+      xpBonusBasisPoints: rarityXpSum,
+      directGoldBonusBasisPoints: rarityGoldSum,
+      rarities,
+    });
+  }
+  const spent = playerTalents.reduce((sum, pt) => sum + upgradeCostFor(Number(pt.rank ?? 0)), 0);
+  const available = Math.max(0, totalLevel - spent);
+  return {
+    points: { earned: totalLevel, spent, available },
+    totalLevel,
+    highestBiomeLevel: Math.max(0, ...biomeList.map((b) => b.masteryLevel)),
+    biomes: biomeList,
+    serverTime: new Date().toISOString(),
+  };
+}
+
+async function buildTalentsState(playerId: string) {
+  const [talents, playerTalents, playerBiomes, playerRows] = await Promise.all([
+    db.select().from(schema.talents).orderBy(schema.talents.orderIndex),
+    db.select().from(schema.playerTalents).where(eq(schema.playerTalents.playerId, playerId)),
+    db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId)),
+    db.select().from(schema.players).where(eq(schema.players.id, playerId)),
+  ]);
+  const player = playerRows[0];
+  const rankMap = new Map(playerTalents.map((t) => [t.talentId, Number(t.rank ?? 0)]));
+  const earned = playerBiomes.reduce((sum, pb) => sum + Number(pb.masteryLevel ?? 0), 0);
+  const spent = playerTalents.reduce((sum, pt) => sum + upgradeCostFor(Number(pt.rank ?? 0)), 0);
+  const available = Math.max(0, earned - spent);
+  const totalRanks = playerTalents.reduce((sum, pt) => sum + Number(pt.rank ?? 0), 0);
+  const canReset = totalRanks > 0 && Number(player?.gold ?? 0) >= 50000000 && Number(player?.relics ?? 0) >= 2500;
+
+  return {
+    points: { earned, spent, available },
+    talents: talents.map((t) => {
+      const rank = rankMap.get(t.id) ?? 0;
+      const eff = typeof t.effectPerRank === 'number' ? t.effectPerRank * rank : t.effectPerRank;
+      const nextEff = typeof t.effectPerRank === 'number' ? t.effectPerRank * (rank + 1) : t.effectPerRank;
+      const stepCost = Math.max(1, upgradeCostFor(rank + 1) - upgradeCostFor(rank));
+      const prereqOk = !t.prerequisiteTalentId || (rankMap.get(t.prerequisiteTalentId) ?? 0) >= Math.max(Number(t.prerequisiteRank ?? 1), rank + 1);
+      const isMax = rank >= t.maxRank;
+      const hasPoints = available >= stepCost;
+      const canUpgrade = !isMax && prereqOk && hasPoints;
+      const blockedReason = isMax ? 'max_rank' : !prereqOk ? 'prerequisite' : !hasPoints ? 'points' : null;
+      return {
+        id: t.id,
+        name: t.name,
+        description: t.description,
+        rank,
+        effectKind: t.effectKind,
+        effectPerRank: t.effectPerRank,
+        currentEffect: eff,
+        nextEffect: nextEff,
+        upgradeCost: stepCost,
+        prerequisiteTalentId: t.prerequisiteTalentId,
+        prerequisiteRank: t.prerequisiteRank,
+        canUpgrade,
+        blockedReason,
+      };
+    }),
+    reset: { cost: { gold: 50000000, relics: 2500 }, canReset },
+    serverTime: new Date().toISOString(),
+  };
+}
+
 async function contributeMastery(playerId: string, targetId: string, qty: number) {
-  const [targetRows, rec, fishRows] = await Promise.all([
+  const [targetRows, fishRows] = await Promise.all([
     db.select().from(schema.masteryTargets).where(eq(schema.masteryTargets.id, targetId)),
-    db.select().from(schema.playerMasteryProgress).where(and(eq(schema.playerMasteryProgress.playerId, playerId), eq(schema.playerMasteryProgress.targetId, targetId))),
     db.select().from(schema.fish),
   ]);
   const target = targetRows[0];
   if (!target) throw new AppError('TARGET_NOT_FOUND', '专精目标不存在。');
-  const inv = (await db.select().from(schema.playerInventoryFish).where(and(eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, target.fishId))))[0];
-  const currentContributed = Number(rec[0]?.contributedQuantity ?? 0);
-  const canAdd = Math.min(qty, inv?.quantity ?? 0, Math.max(0, Number(target.requiredQuantity) - currentContributed));
-  if (canAdd <= 0) throw new AppError('INSUFFICIENT_FISH', '鱼获数量不足。');
-  await db.transaction(async (tx) => {
-    await tx.update(schema.playerInventoryFish).set({ quantity: (inv?.quantity ?? 0) - canAdd }).where(and(eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, target.fishId)));
-    const current = (await tx.select().from(schema.playerMasteryProgress).where(and(eq(schema.playerMasteryProgress.playerId, playerId), eq(schema.playerMasteryProgress.targetId, target.id))))[0];
-    const newTotal = Number(current?.contributedQuantity ?? 0) + canAdd;
-    let completedLevel = current?.completedLevel ?? 0;
-    let levelUps = 0;
-    while (newTotal >= Number(target.requiredQuantity) * (completedLevel + 1) && completedLevel < target.maxLevel) {
-      completedLevel += 1;
-      levelUps += 1;
+
+  const outcome = await withPlayerLock(playerId, async (tx) => {
+    const [invRows, rec, biomeTargets, biomeProgress, playerBiomeRows] = await Promise.all([
+      tx.select().from(schema.playerInventoryFish).where(and(
+        eq(schema.playerInventoryFish.playerId, playerId),
+        eq(schema.playerInventoryFish.fishId, target.fishId),
+      )),
+      tx.select().from(schema.playerMasteryProgress).where(and(
+        eq(schema.playerMasteryProgress.playerId, playerId),
+        eq(schema.playerMasteryProgress.targetId, targetId),
+      )),
+      tx.select().from(schema.masteryTargets).where(eq(schema.masteryTargets.biomeId, target.biomeId)),
+      tx.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
+      tx.select().from(schema.playerBiomes).where(and(
+        eq(schema.playerBiomes.playerId, playerId),
+        eq(schema.playerBiomes.biomeId, target.biomeId),
+      )),
+    ]);
+
+    const MASTERY_RARITIES = ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane'] as const;
+    const bpMap = new Map(biomeProgress.map((p: any) => [p.targetId, p]));
+    const completedByRarity = (overrideTargetId?: string, overrideCompleted?: number) => {
+      const counts = new Map<string, number>();
+      for (const r of MASTERY_RARITIES) counts.set(r, 0);
+      for (const bt of biomeTargets) {
+        const lv = bt.id === overrideTargetId
+          ? Number(overrideCompleted ?? 0)
+          : Number((bpMap.get(bt.id) as any)?.completedLevel ?? 0);
+        if (lv >= 1) counts.set(bt.rarity, (counts.get(bt.rarity) ?? 0) + 1);
+      }
+      return counts;
+    };
+
+    const beforeCounts = completedByRarity();
+    const prevBiomeLevel = Math.min(...MASTERY_RARITIES.map((r) => beforeCounts.get(r) ?? 0));
+    const currentRarityLevel = beforeCounts.get(target.rarity) ?? 0;
+    if ((rec[0]?.completedLevel ?? 0) >= 1) {
+      throw new AppError('TARGET_COMPLETED', '该专精目标已完成。');
     }
-    await tx.insert(schema.playerMasteryProgress).values({ playerId, targetId: target.id, contributedQuantity: newTotal, completedLevel })
-      .onConflictDoUpdate({ target: [schema.playerMasteryProgress.playerId, schema.playerMasteryProgress.targetId], set: { contributedQuantity: newTotal, completedLevel } });
-    if (levelUps > 0) {
-      const playerBiome = (await tx.select().from(schema.playerBiomes).where(and(eq(schema.playerBiomes.playerId, playerId), eq(schema.playerBiomes.biomeId, target.biomeId))))[0];
-      const newLevel = (playerBiome?.masteryLevel ?? 0) + levelUps;
-      await tx.update(schema.playerBiomes).set({ masteryLevel: newLevel, xpBonusBasisPoints: newLevel * 250, directGoldBonusBasisPoints: newLevel * 250 }).where(and(eq(schema.playerBiomes.playerId, playerId), eq(schema.playerBiomes.biomeId, target.biomeId)));
+    if (currentRarityLevel >= prevBiomeLevel + 3) {
+      throw new AppError('MASTERY_WAITING', `该稀有度已领先当前地图最低等级（Lv ${prevBiomeLevel}）3 级，请先推进其他稀有度。`);
     }
+
+    const inv = invRows[0];
+    if (inv?.isLocked) throw new AppError('FISH_LOCKED', '该鱼种已锁定。');
+    const currentContributed = Number(rec[0]?.contributedQuantity ?? 0);
+    const required = Number(target.requiredQuantity);
+    const canAdd = Math.min(qty, inv?.quantity ?? 0, Math.max(0, required - currentContributed));
+    if (canAdd <= 0) throw new AppError('INVENTORY_QUANTITY_INSUFFICIENT', '鱼获数量不足。');
+
+    const deducted = await tx.update(schema.playerInventoryFish)
+      .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${canAdd}` })
+      .where(and(
+        eq(schema.playerInventoryFish.playerId, playerId),
+        eq(schema.playerInventoryFish.fishId, target.fishId),
+        sql`${schema.playerInventoryFish.quantity} >= ${canAdd}`,
+      ))
+      .returning();
+    if (!deducted.length) throw new AppError('INVENTORY_QUANTITY_INSUFFICIENT', '鱼获数量不足。');
+
+    const newTotal = currentContributed + canAdd;
+    const completedLevel = newTotal >= required ? 1 : 0;
+    const rarityCompleted = completedLevel >= 1;
+    await tx.insert(schema.playerMasteryProgress)
+      .values({ playerId, targetId: target.id, contributedQuantity: newTotal, completedLevel })
+      .onConflictDoUpdate({
+        target: [schema.playerMasteryProgress.playerId, schema.playerMasteryProgress.targetId],
+        set: { contributedQuantity: newTotal, completedLevel },
+      });
+
+    let biomeLevelsGained = 0;
+    if (rarityCompleted) {
+      const afterCounts = completedByRarity(target.id, completedLevel);
+      const newBiomeLevel = Math.min(...MASTERY_RARITIES.map((r) => afterCounts.get(r) ?? 0));
+      biomeLevelsGained = Math.max(0, newBiomeLevel - prevBiomeLevel);
+      let totalXpBp = 0;
+      let totalGoldBp = 0;
+      for (const bt of biomeTargets) {
+        const lv = bt.id === target.id ? completedLevel : Number((bpMap.get(bt.id) as any)?.completedLevel ?? 0);
+        if (lv >= 1) {
+          totalXpBp += Number(bt.xpBonusBasisPointsPerLevel ?? computeMasteryBonusBasisPoints(bt.rarity));
+          totalGoldBp += Number(bt.directGoldBonusBasisPointsPerLevel ?? computeMasteryBonusBasisPoints(bt.rarity));
+        }
+      }
+      await ensureNextMasteryTarget(tx, target.biomeId, target.rarity, target.levelIndex + 1);
+      const playerBiome = playerBiomeRows[0];
+      await tx.insert(schema.playerBiomes).values({
+        playerId,
+        biomeId: target.biomeId,
+        isUnlocked: playerBiome?.isUnlocked ?? (target.biomeId === 'b_001'),
+        masteryLevel: newBiomeLevel,
+        xpBonusBasisPoints: totalXpBp,
+        directGoldBonusBasisPoints: totalGoldBp,
+      }).onConflictDoUpdate({
+        target: [schema.playerBiomes.playerId, schema.playerBiomes.biomeId],
+        set: {
+          masteryLevel: newBiomeLevel,
+          xpBonusBasisPoints: totalXpBp,
+          directGoldBonusBasisPoints: totalGoldBp,
+        },
+      });
+
+      // Sync active fishing run snapshot immediately so map mastery takes effect without restarting
+      const runningRuns = await tx.select().from(schema.fishingRuns).where(and(
+        eq(schema.fishingRuns.playerId, playerId),
+        eq(schema.fishingRuns.status, 'running'),
+        eq(schema.fishingRuns.biomeId, target.biomeId),
+      ));
+      for (const run of runningRuns) {
+        const snap: any = { ...(run.snapshot ?? {}) };
+        snap.effects = {
+          ...(snap.effects ?? {}),
+          mapMasteryLevel: newBiomeLevel,
+          mapXpBonusBasisPoints: totalXpBp,
+          mapDirectGoldBonusBasisPoints: totalGoldBp,
+        };
+        await tx.update(schema.fishingRuns).set({ snapshot: snap }).where(eq(schema.fishingRuns.id, run.id));
+      }
+    }
+    return { canAdd, rarityCompleted, biomeLevelsGained };
   });
-  return { success: true, fishName: fishRows.find((fish) => fish.id === target.fishId)?.name ?? target.fishId, contributed: canAdd, serverTime: new Date().toISOString() };
+
+  return {
+    success: true,
+    biomeId: target.biomeId,
+    rarity: target.rarity,
+    fishId: target.fishId,
+    fishName: fishRows.find((fish) => fish.id === target.fishId)?.name ?? target.fishId,
+    contributed: outcome.canAdd,
+    rarityCompleted: outcome.rarityCompleted,
+    biomeLevelsGained: outcome.biomeLevelsGained,
+    serverTime: new Date().toISOString(),
+  };
 }

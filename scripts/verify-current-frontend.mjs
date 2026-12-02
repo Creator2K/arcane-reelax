@@ -3,7 +3,7 @@ import path from 'node:path';
 const root=process.cwd();
 const required=[
   'web/recovered/index.html',
-  'web/recovered/assets/index-Cn9pyXL5.js',
+  'web/recovered/assets/index-4tUIWu2j.js',
   'web/recovered/assets/index-Ck9Srn7m.css',
   'web/public/assets/ibm-plex-mono-latin-400-normal-DMJ8VG8y.woff2',
   'web/public/branding/arcane-reelax-lockup.webp',

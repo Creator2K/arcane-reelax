@@ -2,7 +2,7 @@
 
 一款以海洋、鱼获与装备养成为核心的网页钓鱼游戏。
 
-在线体验：[https://reelax.cn](https://reelax.cn)
+> 本仓库基于上游 [Creator2K/arcane-reelax](https://github.com/Creator2K/arcane-reelax) 维护，包含多项并发安全修复、玩法增强与自托管部署优化。
 
 ## 游戏内容
 
@@ -15,12 +15,38 @@
 - 注册登录、邮箱验证、密码找回、个人资料与展示柜
 - 完整管理后台，可管理玩家、游戏内容、市场、公告、站点参数、邮件和审计记录
 
-## 本地运行
+## 本分支主要改动
 
-需要安装 Node.js 20+、Docker 和 npm。
+- **并发与数据一致性修复**：新增玩家级事务锁（`playerLock`）、唯一运行约束与幂等校验（迁移 `0014_player_locks_and_idempotency.sql`），修复钓鱼重复结算、切图状态同步、任务/成就/献祭/CDK 并发问题。
+- **玩法与运营功能扩展**：新增机器人模拟、官方鱼获回购、稀有鱼保底、QQ 白名单、魔法石独立服务、赛事计分与管理后台扩展页面。
+- **自托管部署增强**：支持 `HOST`、`COOKIE_SECURE`、`LOG_LEVEL` 环境变量，并附带数据库备份脚本与纯 HTTP 内网兜底补丁脚本（`bin/`）。
+
+## 环境要求
+
+- Node.js 20+ 与 npm
+- PostgreSQL 16+（本地开发可使用仓库自带的 `docker-compose.yml` 一键启动）
+
+## 本地开发运行
+
+1. **创建配置文件**
+
+```bash
+cp .env.example .env
+```
+
+按需修改 `.env` 中的 `DATABASE_URL`、`ADMIN_PASSWORD`、`ADMIN_SESSION_SECRET`（如需自动创建测试账号，可填写 `TEST_USER_EMAIL` 和 `TEST_USER_PASSWORD`，开发环境默认邮箱验证码为 `123456`）。
+
+2. **启动 PostgreSQL（仅限本地开发）**
 
 ```bash
 docker compose up -d
+```
+
+> `docker-compose.yml` 仅用于本地开发启动 PostgreSQL（默认账号密码 `reelax` / `reelax_dev`），未打包 Node 应用本身。生产环境请使用独立数据库与强密码。
+
+3. **安装依赖、执行迁移并启动**
+
+```bash
 npm install
 npm run db:migrate -w server
 npm run seed
@@ -33,31 +59,55 @@ npm run dev
 - 管理后台：<http://localhost:3000/admin>
 - 运行状态：<http://localhost:3000/api/health>
 
-## 初始配置
+## 生产环境部署
 
-复制环境变量模板：
+1. **准备 `.env`**
 
-```bash
-cp .env.example .env
-```
-
-在 `.env` 中填写：
+配置独立强密码与生产参数：
 
 ```env
-DATABASE_URL=postgres://reelax:reelax_dev@localhost:5432/reelax
+DATABASE_URL=postgres://reelax:<强密码>@127.0.0.1:5432/reelax
+HOST=127.0.0.1
 PORT=3000
-NODE_ENV=development
+NODE_ENV=production
+LOG_LEVEL=warn
 
 ADMIN_USERNAME=admin
-ADMIN_PASSWORD=设置一个安全的管理员密码
-ADMIN_SESSION_SECRET=设置一个足够长的随机密钥
-
-TEST_USER_EMAIL=测试账号邮箱
-TEST_USER_PASSWORD=测试账号密码
-EMAIL_VERIFICATION_CODE=123456
+ADMIN_PASSWORD=<安全管理员密码>
+ADMIN_SESSION_SECRET=<至少32位随机密钥>
+FRONTEND_ORIGIN=https://your-domain.example.com
 ```
 
-`npm run seed` 会在配置了 `TEST_USER_EMAIL` 和 `TEST_USER_PASSWORD` 时创建本地测试账号。开发环境邮箱验证码默认为 `123456`。
+2. **安装、迁移、构建并启动**
+
+```bash
+npm install
+npm run db:migrate -w server
+npm run seed          # 仅首次部署初始化基础数据时执行
+npm run build
+npm start
+```
+
+建议使用 `systemd` 或 `PM2` 守护进程，并在前置 Nginx / Caddy / Nginx Proxy Manager 中配置 HTTPS 反向代理。
+
+3. **纯 HTTP 内网部署注意事项（无 HTTPS 时）**
+
+- 在 `.env` 中设置 `COOKIE_SECURE=false`（否则浏览器在非 HTTPS 下不会回传会话 Cookie，导致登录失效）。
+- 浏览器在纯 HTTP 非安全上下文中不提供 `crypto.randomUUID()`，每次 `npm run build` 后需执行兜底补丁：
+
+```bash
+python3 bin/patch-insecure-context.py
+```
+
+- 启用 HTTPS 后，请将 `COOKIE_SECURE` 改回 `true`（或删除该项），并正确设置 `FRONTEND_ORIGIN`。
+
+4. **数据库备份（可选）**
+
+```bash
+bash bin/backup.sh
+```
+
+默认读取仓库根目录的 `.env` 并备份到 `/var/backups/reelax`（保留 14 天），可通过 `REELAX_ENV_FILE`、`REELAX_BACKUP_DIR`、`REELAX_BACKUP_KEEP_DAYS` 环境变量覆盖。
 
 ## 管理后台
 
@@ -66,28 +116,19 @@ EMAIL_VERIFICATION_CODE=123456
 - 玩家查询、资源发放、等级调整、改名、封禁和密码重置
 - 鱼种、地图、公告、天气、全局增益和排行榜管理
 - 市场订单、社交数据和运营数据查看
-- 游戏名称、QQ 群、客服邮箱、备案信息、注册策略和 SMTP 邮件配置
+- 游戏名称、QQ 群、客服邮箱、备案信息、注册策略、白名单和 SMTP 邮件配置
 - 管理操作审计
 
 SMTP 配置完成后，注册验证、邮箱验证和密码找回会直接发送邮件。
 
-## 生产运行
-
-```bash
-npm run build
-npm start
-```
-
-生产环境请使用独立的数据库密码、管理员密码和会话密钥，并正确配置 HTTPS、域名与邮件服务。
-
-## 检查
+## 检查与测试
 
 ```bash
 npm test
 npm run audit:ui
 ```
 
-检查内容包括游戏素材、页面路由、主要交互、页面错误与接口异常。
+检查内容包括后端单元测试、游戏素材完整性、前端恢复产物校验、页面路由、主要交互与接口异常。
 
 ## 版权说明
 

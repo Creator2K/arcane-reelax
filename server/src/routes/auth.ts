@@ -8,8 +8,10 @@ import { AppError } from '../util/errors.js';
 import { SESSION_COOKIE, requireAuth, requireAuthOrNull } from '../services/auth.js';
 import { USER_AGREEMENT_VERSION } from '../constants.js';
 import { loadPlayerContext } from '../services/playerState.js';
+import { normalizeReincarnationRound } from '../services/reincarnationDisplay.js';
 import { sendVerificationCode } from '../services/mail.js';
 import { loadMailConfig, loadRegistrationPolicy } from '../services/siteConfig.js';
+import { assertEmailAllowedByQqWhitelist, isPlayerAllowedForMarket } from '../services/qqWhitelist.js';
 import { randomUUID } from 'node:crypto';
 
 const sessionMaxAgeMs = 30 * 24 * 60 * 60 * 1000;
@@ -45,6 +47,12 @@ async function deliverEmailCode(email: string, purpose: 'register' | 'reset' | '
     }
   }
   if (process.env.NODE_ENV === 'production') {
+    if (purpose === 'register') {
+      const policy = await loadRegistrationPolicy();
+      if (!policy.requireEmailVerification) {
+        return { delivery: 'console' as const, devCode: undefined };
+      }
+    }
     throw new AppError('EMAIL_NOT_CONFIGURED', '邮件服务尚未配置，请联系管理员。', 503);
   }
   return { delivery: 'console' as const, devCode: issued.code };
@@ -71,10 +79,13 @@ function recordLoginFailure(key: string) {
 
 
 function setSessionCookie(reply: any, sessionId: string) {
+  const cookieSecure = process.env.COOKIE_SECURE !== undefined
+    ? process.env.COOKIE_SECURE === 'true'
+    : process.env.NODE_ENV === 'production';
   reply.setCookie(SESSION_COOKIE, sessionId, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    secure: cookieSecure,
     path: '/',
     maxAge: Math.floor(sessionMaxAgeMs / 1000),
   });
@@ -103,10 +114,13 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       emailVerificationCode: z.string().regex(/^\d{6}$/).optional(),
     }).parse(req.body as any);
 
-    if (registrationPolicy.requireEmailVerification && !body.emailVerificationCode) {
+    const qqCheck = await assertEmailAllowedByQqWhitelist(body.email, 'register');
+    const mailConfigured = (await loadMailConfig()).enabled;
+    const emailCodeRequired = !qqCheck.enabled && registrationPolicy.requireEmailVerification && mailConfigured;
+    if (emailCodeRequired && !body.emailVerificationCode) {
       throw new AppError('EMAIL_CODE_REQUIRED', '请输入邮箱验证码。');
     }
-    if (body.emailVerificationCode && !verifyEmailCode(body.email, 'register', body.emailVerificationCode)) {
+    if (emailCodeRequired && body.emailVerificationCode && !verifyEmailCode(body.email, 'register', body.emailVerificationCode)) {
       throw new AppError('INVALID_EMAIL_CODE', '邮箱验证码不正确或已过期。');
     }
     if (registrationPolicy.requireAgreement && (!body.acceptedUserAgreement || body.acceptedUserAgreementVersion !== USER_AGREEMENT_VERSION)) {
@@ -191,7 +205,11 @@ export async function registerAuthRoutes(app: FastifyInstance) {
 
   app.post('/api/auth/email-verification/send', async (req) => {
     const body = z.object({ email: emailSchema, nickname: z.string().optional(), captcha: z.unknown().optional() }).parse(req.body as any);
+    const qqCheck = await assertEmailAllowedByQqWhitelist(body.email, 'register');
     const issued = issueEmailCode(body.email, 'register');
+    if (qqCheck.enabled) {
+      return { verificationId: body.email, nextSendAt: issued.nextSendAt, expiresAt: issued.expiresAt, serverTime: new Date().toISOString(), delivery: 'console' as const };
+    }
     const delivery = await deliverEmailCode(body.email, 'register', issued);
     return { verificationId: body.email, nextSendAt: issued.nextSendAt, expiresAt: issued.expiresAt, serverTime: new Date().toISOString(), delivery: delivery.delivery, ...(delivery.devCode ? { devCode: delivery.devCode } : {}) };
   });
@@ -206,15 +224,24 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     const body = z.object({ email: emailSchema, captcha: z.unknown().optional() }).parse(req.body as any);
     const account = (await db.select().from(schema.accounts).where(eq(schema.accounts.id, player.accountId)))[0];
     if (!account || account.email !== body.email.toLowerCase()) throw new AppError('EMAIL_MISMATCH', '请使用当前账号绑定的邮箱。');
+    const qqCheck = await assertEmailAllowedByQqWhitelist(body.email, 'market');
     const issued = issueEmailCode(body.email, 'verify');
+    if (qqCheck.enabled) {
+      return { verificationId: body.email, nextSendAt: issued.nextSendAt, expiresAt: issued.expiresAt, serverTime: new Date().toISOString(), delivery: 'console' as const };
+    }
     const delivery = await deliverEmailCode(body.email, 'verify', issued);
     return { verificationId: body.email, nextSendAt: issued.nextSendAt, expiresAt: issued.expiresAt, serverTime: new Date().toISOString(), delivery: delivery.delivery, ...(delivery.devCode ? { devCode: delivery.devCode } : {}) };
   });
 
   app.post('/api/account/email-verification/confirm', async (req, reply) => {
-    await requireAuth(req, reply);
+    const player = await requireAuth(req, reply);
     const body = z.object({ email: emailSchema, code: z.string().regex(/^\d{6}$/) }).parse(req.body as any);
-    if (!verifyEmailCode(body.email, 'verify', body.code)) throw new AppError('INVALID_EMAIL_CODE', '邮箱验证码不正确或已过期。');
+    const account = (await db.select().from(schema.accounts).where(eq(schema.accounts.id, player.accountId)))[0];
+    if (!account || account.email !== body.email.toLowerCase()) throw new AppError('EMAIL_MISMATCH', '请使用当前账号绑定的邮箱。');
+    const qqCheck = await assertEmailAllowedByQqWhitelist(body.email, 'market');
+    if (!qqCheck.enabled && !verifyEmailCode(body.email, 'verify', body.code)) {
+      throw new AppError('INVALID_EMAIL_CODE', '邮箱验证码不正确或已过期。');
+    }
     return { emailVerified: true, serverTime: new Date().toISOString() };
   });
 
@@ -353,9 +380,16 @@ export async function buildSession(player: typeof schema.players.$inferSelect) {
         identityVersion: null,
       };
 
-  const title = player.equippedTitleId
-    ? (await db.select().from(schema.titles).where(eq(schema.titles.id, player.equippedTitleId)))[0]
-    : null;
+  const [title, qqMarketAllowed, reincSettingRow] = await Promise.all([
+    player.equippedTitleId
+      ? db.select().from(schema.titles).where(eq(schema.titles.id, player.equippedTitleId)).then((r) => r[0] ?? null)
+      : Promise.resolve(null),
+    isPlayerAllowedForMarket(player.accountId),
+    db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${player.id}`)).then((r) => r[0] ?? null),
+  ]);
+  const reincRanks = ((reincSettingRow?.value as any)?.ranks && typeof (reincSettingRow?.value as any).ranks === 'object')
+    ? (reincSettingRow!.value as any).ranks
+    : { origin: 1 };
 
   return {
     player: {
@@ -372,9 +406,9 @@ export async function buildSession(player: typeof schema.players.$inferSelect) {
       unspentStatPoints: player.unspentStatPoints,
       freeRodResetCredits: player.freeRodResetCredits,
       marketAccessStatus: player.marketAccessStatus,
-      canAccessMarket: player.marketAccessStatus === 'enabled',
+      canAccessMarket: player.marketAccessStatus === 'enabled' && qqMarketAllowed,
       lighthouseEffects: {
-        experienceBonusBasisPoints: context.artifacts.filter((item) => item.definition.statType === 'experience').reduce((sum, item) => sum + item.level * 2, 0),
+        experienceBonusBasisPoints: context.artifacts.filter((item) => item.definition.statType === 'experience').reduce((sum, item) => sum + item.level * 20, 0),
         directGoldMinimumBonus: context.artifacts.filter((item) => item.definition.statType === 'direct_gold_min').reduce((sum, item) => sum + item.level * item.definition.baseBonus, 0),
         directGoldMaximumBonus: context.artifacts.filter((item) => item.definition.statType === 'direct_gold_max').reduce((sum, item) => sum + item.level * item.definition.baseBonus, 0),
         competitionScoreBonusBasisPoints: context.artifacts.filter((item) => item.definition.statType === 'competition').reduce((sum, item) => sum + item.level * item.definition.baseBonus, 0),
@@ -397,6 +431,9 @@ export async function buildSession(player: typeof schema.players.$inferSelect) {
       stats: context.stats,
       reincarnation: {
         round: context.reincarnation.round,
+        ranks: reincRanks,
+        equipmentRanks: context.magicStoneEquipmentRanks,
+        equipmentPercentageBasisPoints: context.magicStonePercentageBasisPoints,
         points: {
           strength: context.reincarnation.strengthPoints,
           intelligence: context.reincarnation.intelligencePoints,
@@ -410,6 +447,7 @@ export async function buildSession(player: typeof schema.players.$inferSelect) {
       nickname: player.nickname,
       guildTag,
       level: player.level,
+      reincarnationRound: normalizeReincarnationRound(context.reincarnation.round),
       avatar: avatar[0]
         ? { id: avatar[0].id, name: avatar[0].name, imagePath: avatar[0].imagePath, isActive: true }
         : { id: 'moonfall-scout', name: '溪谷巡游者', imagePath: '/fish/b_001_common_01.webp', isActive: true },

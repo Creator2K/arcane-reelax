@@ -1,0 +1,24 @@
+    <!-- reelax-insecure-context-shim: start -->
+    <script>
+      /* HTTP 内网部署时 crypto.randomUUID 不存在（该 API 仅在安全上下文可用），
+         这里用 crypto.getRandomValues 补齐，避免前端生成幂等键时抛错。 */
+      (function () {
+        var c = self.crypto || self.msCrypto;
+        if (!c || typeof c.randomUUID === 'function' || typeof c.getRandomValues !== 'function') return;
+        var impl = function () {
+          var b = c.getRandomValues(new Uint8Array(16));
+          b[6] = (b[6] & 15) | 64;
+          b[8] = (b[8] & 63) | 128;
+          var h = [];
+          for (var i = 0; i < 16; i++) h.push((b[i] + 256).toString(16).slice(1));
+          return h.slice(0, 4).join('') + '-' + h.slice(4, 6).join('') + '-' + h.slice(6, 8).join('') +
+                 '-' + h.slice(8, 10).join('') + '-' + h.slice(10, 16).join('');
+        };
+        try {
+          Object.defineProperty(c, 'randomUUID', { value: impl, configurable: true, writable: true });
+        } catch (e) {
+          try { c.randomUUID = impl; } catch (e2) {}
+        }
+      })();
+    </script>
+    <!-- reelax-insecure-context-shim: end -->

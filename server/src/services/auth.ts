@@ -36,10 +36,13 @@ export async function requireAuth(req: FastifyRequest, reply: FastifyReply): Pro
   if (session.expiresAt.getTime() - now.getTime() < maxAge / 2) {
     await db.update(schema.sessions).set({ expiresAt: new Date(now.getTime() + maxAge) }).where(eq(schema.sessions.id, session.id));
   }
+  const cookieSecure = process.env.COOKIE_SECURE !== undefined
+    ? process.env.COOKIE_SECURE === 'true'
+    : process.env.NODE_ENV === 'production';
   reply.setCookie(SESSION_COOKIE, sessionId, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    secure: cookieSecure,
     path: '/',
     maxAge: Math.floor(maxAge / 1000),
   });

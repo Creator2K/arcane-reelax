@@ -2,28 +2,62 @@ import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { eq, and, sql } from 'drizzle-orm';
 
-export async function syncAchievementProgress(playerId: string) {
-  const [player, stats, weatherCasts, baitCasts, biomeCasts, progress, defs, inv, biomes, playerBiomes, mastery, rods, fishRows] = await Promise.all([
+let staticCache: {
+  loadedAt: number;
+  defs: (typeof schema.achievementDefinitions.$inferSelect)[];
+  biomes: (typeof schema.biomes.$inferSelect)[];
+  fishById: Map<string, typeof schema.fish.$inferSelect>;
+  biomeTotalFish: Map<string, number>;
+} | null = null;
+
+async function getAchievementStaticData() {
+  const now = Date.now();
+  if (staticCache && now - staticCache.loadedAt < 60_000) {
+    return staticCache;
+  }
+  const [defs, biomes, fishRows] = await Promise.all([
+    db.select().from(schema.achievementDefinitions),
+    db.select().from(schema.biomes),
+    db.select().from(schema.fish),
+  ]);
+  const fishById = new Map(fishRows.map((f) => [f.id, f]));
+  const biomeTotalFish = new Map<string, number>();
+  for (const f of fishRows) {
+    biomeTotalFish.set(f.biomeId, (biomeTotalFish.get(f.biomeId) ?? 0) + 1);
+  }
+  staticCache = { loadedAt: now, defs, biomes, fishById, biomeTotalFish };
+  return staticCache;
+}
+
+const lastSyncByPlayer = new Map<string, number>();
+
+export async function syncAchievementProgress(playerId: string, force = false) {
+  const now = Date.now();
+  if (!force) {
+    const prev = lastSyncByPlayer.get(playerId) ?? 0;
+    if (now - prev < 5_000) return [];
+  }
+  lastSyncByPlayer.set(playerId, now);
+
+  const [staticData, player, stats, weatherCasts, baitCasts, biomeCasts, progress, inv, playerBiomes, mastery, rods] = await Promise.all([
+    getAchievementStaticData(),
     db.select().from(schema.players).where(eq(schema.players.id, playerId)),
     db.select().from(schema.playerStats).where(eq(schema.playerStats.playerId, playerId)),
     db.select().from(schema.playerWeatherCasts).where(eq(schema.playerWeatherCasts.playerId, playerId)),
     db.select().from(schema.playerBaitCasts).where(eq(schema.playerBaitCasts.playerId, playerId)),
     db.select().from(schema.playerBiomeCasts).where(eq(schema.playerBiomeCasts.playerId, playerId)),
     db.select().from(schema.playerAchievements).where(eq(schema.playerAchievements.playerId, playerId)),
-    db.select().from(schema.achievementDefinitions),
     db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
-    db.select().from(schema.biomes),
     db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId)),
     db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
     db.select().from(schema.playerRods).where(eq(schema.playerRods.playerId, playerId)),
-    db.select().from(schema.fish),
   ]);
 
   const p = player[0];
   const s = stats[0];
-  const fishDefs: any[] = fishRows ?? [];
-  if (!p || !s) return;
+  if (!p || !s) return [];
 
+  const { defs, biomes, fishById, biomeTotalFish } = staticData;
   const wMap = new Map(weatherCasts.map((x) => [x.weatherId, x.casts]));
   const bMap = new Map(baitCasts.map((x) => [x.baitId, x.casts]));
   const bcMap = new Map(biomeCasts.map((x) => [x.biomeId, x.casts]));
@@ -31,53 +65,60 @@ export async function syncAchievementProgress(playerId: string) {
   const progMap = new Map(progress.map((x) => [x.achievementId, x]));
   const unlocked = new Map(playerBiomes.filter((x) => x.isUnlocked).map((x) => [x.biomeId, true]));
   const biomeDefMap = new Map(biomes.map((x) => [x.id, x]));
-  const biomeTotalFish = new Map<string, number>();
-  for (const f of fishDefs) {
-    biomeTotalFish.set(f.biomeId, (biomeTotalFish.get(f.biomeId) ?? 0) + 1);
-  }
   const discoveredByBiome = new Map<string, number>();
+  let discoveredTotal = 0;
   for (const [fishId, rec] of invMap) {
-    if ((rec?.totalCaught ?? 0) === 0) continue;
-    const def = fishDefs.find((f) => f.id === fishId);
+    if ((rec?.totalCaught ?? 0) <= 0) continue;
+    discoveredTotal += 1;
+    const def = fishById.get(fishId);
     if (def) discoveredByBiome.set(def.biomeId, (discoveredByBiome.get(def.biomeId) ?? 0) + 1);
   }
 
-  const discoveredTotal = inv.filter((x) => x.totalCaught > 0).length;
   const masteryTotal = mastery.reduce((sum, m) => sum + (m.completedLevel ?? 0), 0);
   const rodTotalLevels = rods.reduce((sum, r) => sum + Math.max(0, r.level - 1), 0);
 
-  const updates: Array<{ id: string; progress: number; status: string }> = [];
+  const ctx: Ctx = {
+    player: p, stats: s,
+    weatherCasts: wMap, baitCasts: bMap, biomeCasts: bcMap,
+    discoveredTotal, unlocked, biomeDefMap, biomeTotalFish, discoveredByBiome,
+    masteryTotal, rodTotalLevels, invMap, gearUpgrades: p.totalGearUpgrades,
+    marketTrades: s.marketTrades, npcSold: p.npcFishSoldQuantity,
+    personalTournaments: s.personalTournaments, guildTournaments: s.guildTournaments,
+    chestsOpened: p.totalChestsOpened, chestsDropped: p.totalChestsDropped,
+    gearDropped: p.totalGearDropped, relics: p.totalRelicQuantity,
+    onlineCasts: s.onlineCasts, offlineCasts: s.offlineCasts,
+    loginDays: s.loginDays,
+  };
 
+  const toUpsert: Array<{ playerId: string; achievementId: string; progress: number; status: string }> = [];
   for (const d of defs) {
     const rec = progMap.get(d.id);
     if (rec?.status === 'claimed') continue;
-    const value = computeValue(d.id, {
-      player: p, stats: s,
-      weatherCasts: wMap, baitCasts: bMap, biomeCasts: bcMap,
-      discoveredTotal, unlocked, biomeDefMap, biomeTotalFish, discoveredByBiome,
-      masteryTotal, rodTotalLevels, invMap, gearUpgrades: p.totalGearUpgrades,
-      marketTrades: s.marketTrades, npcSold: p.npcFishSoldQuantity,
-      personalTournaments: s.personalTournaments, guildTournaments: s.guildTournaments,
-      chestsOpened: p.totalChestsOpened, chestsDropped: p.totalChestsDropped,
-      gearDropped: p.totalGearDropped, relics: p.totalRelicQuantity,
-      onlineCasts: s.onlineCasts, offlineCasts: s.offlineCasts,
-      loginDays: s.loginDays,
-    });
-    if (!rec) {
-      // insert fresh
-      const status = value >= d.threshold ? 'claimable' : 'in_progress';
-      await db.insert(schema.playerAchievements).values({
-        playerId, achievementId: d.id, progress: Math.min(value, d.threshold), status,
-      }).onConflictDoNothing();
-    } else if (value > rec.progress || (value >= d.threshold && rec.status === 'in_progress')) {
-      const status = value >= d.threshold ? 'claimable' : 'in_progress';
-      await db.update(schema.playerAchievements).set({
-        progress: Math.min(value, d.threshold),
+    const value = computeValue(d.id, ctx);
+    const cappedProgress = Math.min(value, d.threshold);
+    const status = value >= d.threshold ? 'claimable' : 'in_progress';
+    if (!rec || cappedProgress > rec.progress || (value >= d.threshold && rec.status === 'in_progress')) {
+      toUpsert.push({
+        playerId,
+        achievementId: d.id,
+        progress: cappedProgress,
         status,
-      }).where(and(eq(schema.playerAchievements.playerId, playerId), eq(schema.playerAchievements.achievementId, d.id)));
+      });
     }
   }
-  return updates;
+
+  if (toUpsert.length > 0) {
+    await db.insert(schema.playerAchievements)
+      .values(toUpsert)
+      .onConflictDoUpdate({
+        target: [schema.playerAchievements.playerId, schema.playerAchievements.achievementId],
+        set: {
+          progress: sql`GREATEST(${schema.playerAchievements.progress}, excluded.progress)`,
+          status: sql`CASE WHEN ${schema.playerAchievements.status} = 'claimed' THEN 'claimed' ELSE excluded.status END`,
+        },
+      });
+  }
+  return [];
 }
 
 interface Ctx {

@@ -5,6 +5,7 @@ import AdminPage from './pages/AdminPage';
 import './styles.css';
 import './pages/pages-basic.css';
 import './pages/pages-more.css';
+import './pages/admin.css';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });
 ReactDOM.createRoot(document.getElementById('root')!).render(

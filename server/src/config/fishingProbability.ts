@@ -1,4 +1,37 @@
 import { RARITY_ORDER } from '../constants.js';
+import { eq } from 'drizzle-orm';
+import { db } from '../db/client.js';
+import * as schema from '../db/schema.js';
+
+// 管理后台个人爆率配置：按玩家存于 globalSettings（key 见下），内存缓存 30 秒，
+// 供同步掷骰函数通过 args.adminMultipliers 读取，只影响该玩家自己的抛竿。
+export function playerProbabilityKey(playerId: string) {
+  return `admin-player-probability:${playerId}`;
+}
+
+export type ProbabilityOverrides = {
+  rarityMultipliers: Record<string, number>;
+  categoryMultipliers: { relic?: number; gear?: number; chest?: number };
+};
+
+const EMPTY_OVERRIDES: ProbabilityOverrides = { rarityMultipliers: {}, categoryMultipliers: {} };
+const playerOverridesCache = new Map<string, { overrides: ProbabilityOverrides; loadedAt: number }>();
+
+export async function ensurePlayerProbabilityOverrides(playerId: string, force = false): Promise<ProbabilityOverrides> {
+  const cached = playerOverridesCache.get(playerId);
+  if (!force && cached && Date.now() - cached.loadedAt < 30_000) return cached.overrides;
+  let overrides = cached?.overrides ?? EMPTY_OVERRIDES;
+  try {
+    const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, playerProbabilityKey(playerId))))[0];
+    const value = row?.value as Partial<ProbabilityOverrides> | undefined;
+    overrides = {
+      rarityMultipliers: value?.rarityMultipliers && typeof value.rarityMultipliers === 'object' ? value.rarityMultipliers : {},
+      categoryMultipliers: value?.categoryMultipliers && typeof value.categoryMultipliers === 'object' ? value.categoryMultipliers : {},
+    };
+  } catch { /* 读取失败时沿用旧缓存 */ }
+  playerOverridesCache.set(playerId, { overrides, loadedAt: Date.now() });
+  return overrides;
+}
 
 export const FISHING_CATEGORY_WEIGHTS = { fish: 980_000, relic: 5_000, gear: 10_000, chest: 5_000 } as const;
 
@@ -51,6 +84,7 @@ export function fishRarityProbabilities(args: {
   baitLuck: number;
   baitMultipliers?: Record<string, number>;
   weatherMultipliers?: Record<string, number>;
+  adminMultipliers?: Record<string, number>;
 }) {
   const minIndex = Math.max(0, args.minRarityIndex);
   const maxIndex = Math.min(RARITY_ORDER.length - 1, args.maxRarityIndex);
@@ -60,7 +94,8 @@ export function fishRarityProbabilities(args: {
     const definition = FISH_RARITY_WEIGHTS[rarity];
     const baitMultiplier = args.baitMultipliers?.[rarity] ?? 1;
     const weatherMultiplier = args.weatherMultipliers?.[rarity] ?? 1;
-    const combinedMultiplier = Math.max(0, baitMultiplier + weatherMultiplier - 1);
+    const adminMultiplier = args.adminMultipliers?.[rarity] ?? 1;
+    const combinedMultiplier = Math.max(0, baitMultiplier + weatherMultiplier + adminMultiplier - 2);
     const sensitivity = definition.luckSensitivity + (sensitivityBonuses[rarity] ?? 0);
     return { rarity, weight: definition.baseWeight * (1 + (effectiveLuck / 100) * sensitivity) * combinedMultiplier };
   });
@@ -85,12 +120,14 @@ export function categoryProbabilities(args: {
   chestRodMultiplier?: number;
   weatherGearMultiplier?: number;
   weatherRelicMultiplier?: number;
+  adminMultipliers?: { relic?: number; gear?: number; chest?: number };
 }) {
+  const adminCategory = args.adminMultipliers ?? {};
   const entries = [
     { category: 'fish', weight: FISHING_CATEGORY_WEIGHTS.fish },
-    { category: 'relic', weight: args.allowsRelic ? FISHING_CATEGORY_WEIGHTS.relic * (args.weatherRelicMultiplier ?? 1) : 0 },
-    { category: 'gear', weight: args.allowsGear ? FISHING_CATEGORY_WEIGHTS.gear * (args.gearRodMultiplier ?? 1) * (args.weatherGearMultiplier ?? 1) : 0 },
-    { category: 'chest', weight: args.allowsChest ? FISHING_CATEGORY_WEIGHTS.chest * (args.chestRodMultiplier ?? 1) : 0 },
+    { category: 'relic', weight: args.allowsRelic ? FISHING_CATEGORY_WEIGHTS.relic * (args.weatherRelicMultiplier ?? 1) * (adminCategory.relic ?? 1) : 0 },
+    { category: 'gear', weight: args.allowsGear ? FISHING_CATEGORY_WEIGHTS.gear * (args.gearRodMultiplier ?? 1) * (args.weatherGearMultiplier ?? 1) * (adminCategory.gear ?? 1) : 0 },
+    { category: 'chest', weight: args.allowsChest ? FISHING_CATEGORY_WEIGHTS.chest * (args.chestRodMultiplier ?? 1) * (adminCategory.chest ?? 1) : 0 },
   ];
   return normalizeWeights(entries.map((item) => ({ rarity: item.category, weight: item.weight })));
 }

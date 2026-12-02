@@ -1,3 +1,4 @@
+import { WEEKLY_MEDAL_DEFINITIONS as WEEKLY_MEDALS } from '../services/weeklyTournamentRewards.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -84,6 +85,7 @@ const SHOP_BUFFS = [
   { id: 'relic-strength-ii', name: '渊流臂力 II', description: '有效力量 +25%', shop: 'relic', currency: 'relic', productType: 'personal_buff', price: 150, buffCategory: 'strength', bonusBasisPoints: 2500, durationSeconds: 1800, isGlobal: false },
   { id: 'relic-luck-i', name: '星鳞灵感 I', description: '有效运气 +10%', shop: 'relic', currency: 'relic', productType: 'personal_buff', price: 75, buffCategory: 'luck', bonusBasisPoints: 1000, durationSeconds: 1800, isGlobal: false },
   { id: 'relic-luck-ii', name: '星鳞灵感 II', description: '有效运气 +25%', shop: 'relic', currency: 'relic', productType: 'personal_buff', price: 150, buffCategory: 'luck', bonusBasisPoints: 2500, durationSeconds: 1800, isGlobal: false },
+  { id: 'fragment-personal-xp', name: '碎光顿悟', description: '个人经验 +25%', shop: 'fragment', currency: 'fragment', productType: 'personal_buff', price: 20, buffCategory: 'experience', bonusBasisPoints: 2500, durationSeconds: 7200, isGlobal: false },
   { id: 'fragment-xp', name: '万流共鸣', description: '全服经验 +50%', shop: 'fragment', currency: 'fragment', productType: 'global_buff', price: 50, buffCategory: 'experience', bonusBasisPoints: 5000, durationSeconds: 7200, isGlobal: true },
   { id: 'fragment-gold', name: '淘金热潮', description: '全服每杆直接金币 +50%', shop: 'fragment', currency: 'fragment', productType: 'global_buff', price: 100, buffCategory: 'gold', bonusBasisPoints: 5000, durationSeconds: 7200, isGlobal: true },
 ];
@@ -107,15 +109,12 @@ const BOAT_DEFINITIONS = [
 const TROPHIES = [
   { id: 'arcane_chaser', name: '奥术追逐者', allStatBonus: 5 },
   { id: 'arcane_chased', name: '被奥术追逐者', allStatBonus: 5 },
-];
-
-const WEEKLY_MEDALS = [
-  { id: 'weekly_gold', name: '周赛金牌', allStatBonus: 6, orderIndex: 0 },
-  { id: 'weekly_silver', name: '周赛银牌', allStatBonus: 4, orderIndex: 1 },
-  { id: 'weekly_bronze', name: '周赛铜牌', allStatBonus: 3, orderIndex: 2 },
-  { id: 'weekly_iron', name: '周赛铁牌', allStatBonus: 2, orderIndex: 3 },
-  { id: 'weekly_stone', name: '周赛石牌', allStatBonus: 1, orderIndex: 4 },
-  { id: 'weekly_wood', name: '周赛木牌', allStatBonus: 0, orderIndex: 5 },
+  { id: 'diamond', name: '钻石奖杯', allStatBonus: 20 },
+  { id: 'platinum', name: '白金奖杯', allStatBonus: 16 },
+  { id: 'gold', name: '黄金奖杯', allStatBonus: 12 },
+  { id: 'silver', name: '白银奖杯', allStatBonus: 8 },
+  { id: 'bronze', name: '青铜奖杯', allStatBonus: 4 },
+  { id: 'participation', name: '参与奖杯', allStatBonus: 0 },
 ];
 
 const QUEST_TEMPLATES = [
